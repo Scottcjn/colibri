@@ -1,0 +1,34 @@
+# GLM-5.2 tool-call draft grammar (colibri metodo F / #48).
+#
+# This is a DRAFT source, not a hard constraint: it never restricts sampling.
+# Wherever it admits exactly one legal byte -- the fixed tag bytes of a
+# <tool_call> block -- those bytes are injected as pre-accepted drafts (~1.0
+# acceptance), so the structural scaffolding of a call is emitted for free.
+# Free-text spans (prose, key names, argument values) force nothing and are
+# generated normally. A wrong or out-of-sync grammar cannot change the output;
+# the adaptive guard disables it below 50% acceptance.
+#
+# Set on the engine:  GRAMMAR=grammars/glm_tool_call.gbnf
+# The forced tag bytes are: <tool_call> <arg_key> </arg_key> <arg_value>
+# </arg_value> </tool_call>  -- exactly the byte runs an agent workload repeats.
+
+root      ::= prose call+ trailer
+
+# leading prose (reasoning / natural language) before the first call
+prose     ::= nonlt*
+
+# one GLM tool call: name line, then key/value arg pairs
+call      ::= "<tool_call>" ident "\n" arg* "</tool_call>" "\n"?
+
+arg       ::= "<arg_key>" keychars "</arg_key>" "\n" "<arg_value>" valchars "</arg_value>" "\n"
+
+# anything after the calls (usually empty or an observation stop token)
+trailer   ::= nonlt*
+
+ident     ::= idchar+
+keychars  ::= idchar+
+idchar    ::= [a-zA-Z0-9_.-]
+
+# argument values and prose: any byte that is not the '<' that opens a tag
+valchars  ::= nonlt*
+nonlt     ::= [^<]

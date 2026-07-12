@@ -19,6 +19,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import coli_tools
+
 
 HERE = Path(__file__).resolve().parent
 END = b"\x01\x01END\x01\x01\n"
@@ -151,25 +154,39 @@ def content_text(content, param):
     return "".join(parts)
 
 
-def render_chat(messages, enable_thinking=False, reasoning_effort=None):
-    """Render the text-only subset of the official GLM-5.2 chat template."""
+def render_chat(messages, enable_thinking=False, reasoning_effort=None, tools=None):
+    """Render the text-only subset of the official GLM-5.2 chat template.
+
+    When `tools` is provided, a Tools system block is prepended, assistant
+    `tool_calls` are replayed as GLM <tool_call> blocks, and `tool`/`function`
+    role messages become <|observation|> turns.
+    """
     if not isinstance(messages, list) or not messages:
         raise APIError(400, "`messages` must be a non-empty array.", "messages")
     prompt = ["[gMASK]<sop>"]
     if enable_thinking:
         effort = "High" if reasoning_effort == "high" else "Max"
         prompt.append(f"<|system|>Reasoning Effort: {effort}")
+    tools_block = coli_tools.render_tools_system(tools) if tools else ""
+    if tools_block:
+        prompt.append(f"<|system|>{tools_block}")
     for index, message in enumerate(messages):
         if not isinstance(message, dict):
             raise APIError(400, "Each message must be an object.", f"messages.{index}")
         role = message.get("role")
-        text = content_text(message.get("content"), f"messages.{index}.content")
+        raw_content = message.get("content")
         if role in ("system", "developer"):
-            prompt.append(f"<|system|>{text}")
+            prompt.append(f"<|system|>{content_text(raw_content, f'messages.{index}.content')}")
         elif role == "user":
-            prompt.append(f"<|user|>{text}")
+            prompt.append(f"<|user|>{content_text(raw_content, f'messages.{index}.content')}")
         elif role == "assistant":
-            prompt.append(f"<|assistant|><think></think>{text.strip()}")
+            text = content_text(raw_content, f"messages.{index}.content") if raw_content is not None else ""
+            calls = message.get("tool_calls")
+            rendered = coli_tools.render_assistant_tool_calls(calls) if calls else ""
+            prompt.append(f"<|assistant|><think></think>{text.strip()}{rendered}")
+        elif role in ("tool", "function"):
+            prompt.append(coli_tools.render_tool_result(
+                content_text(raw_content, f"messages.{index}.content")))
         else:
             raise APIError(400, f"Unsupported message role: {role!r}.",
                            f"messages.{index}.role", "unsupported_role")
@@ -181,9 +198,12 @@ def render_chat(messages, enable_thinking=False, reasoning_effort=None):
 def generation_options(body, limit):
     if body.get("n", 1) != 1:
         raise APIError(400, "Colibri currently supports `n=1` only.", "n", "unsupported_value")
-    for name in ("tools", "functions"):
-        if body.get(name):
-            raise APIError(400, f"`{name}` is not supported yet.", name, "unsupported_parameter")
+    if body.get("functions"):
+        raise APIError(400, "The legacy `functions` parameter is not supported; use `tools`.",
+                       "functions", "unsupported_parameter")
+    tools = body.get("tools")
+    if tools is not None and not isinstance(tools, list):
+        raise APIError(400, "`tools` must be an array.", "tools")
     if body.get("stop") is not None:
         raise APIError(400, "Custom stop sequences are not supported yet.", "stop", "unsupported_parameter")
     if body.get("logprobs"):
@@ -425,7 +445,7 @@ class APIHandler(BaseHTTPRequestHandler):
             except OSError:
                 pass
 
-    def generation(self, body, prompt, request_id, chat):
+    def generation(self, body, prompt, request_id, chat, tools=None):
         maximum, temperature, top_p = generation_options(body, self.server.max_tokens)
         cache_slot = body.get("cache_slot", 0)
         if isinstance(cache_slot, bool) or not isinstance(cache_slot, int) or not 0 <= cache_slot < self.server.kv_slots:
@@ -451,9 +471,21 @@ class APIHandler(BaseHTTPRequestHandler):
                     prompt, maximum, temperature, top_p, output.append, cache_slot)
                 text = "".join(output)
                 finish = "length" if stats["length_limited"] else "stop"
-                choice = ({"index": 0, "message": {"role": "assistant", "content": text,
-                           "refusal": None}, "logprobs": None, "finish_reason": finish} if chat else
-                          {"index": 0, "text": text, "logprobs": None, "finish_reason": finish})
+                if chat and tools:
+                    clean, tool_calls = coli_tools.parse_tool_calls(text)
+                    if tool_calls:
+                        message = {"role": "assistant", "content": clean or None,
+                                   "tool_calls": tool_calls, "refusal": None}
+                        choice = {"index": 0, "message": message, "logprobs": None,
+                                  "finish_reason": "tool_calls"}
+                    else:
+                        choice = {"index": 0, "message": {"role": "assistant", "content": text,
+                                  "refusal": None}, "logprobs": None, "finish_reason": finish}
+                elif chat:
+                    choice = {"index": 0, "message": {"role": "assistant", "content": text,
+                              "refusal": None}, "logprobs": None, "finish_reason": finish}
+                else:
+                    choice = {"index": 0, "text": text, "logprobs": None, "finish_reason": finish}
                 self.send_json(200, {"id": completion_id, "object": object_name, "created": created,
                     "model": self.server.model_id, "choices": [choice], "usage": self.usage(stats)},
                     request_id, queue_headers)
@@ -489,7 +521,14 @@ class APIHandler(BaseHTTPRequestHandler):
                 event([{"index": 0, "delta": {"role": "assistant", "content": ""},
                         "logprobs": None, "finish_reason": None}])
 
+            # With tools we cannot stream token-by-token: a <tool_call> block is
+            # only meaningful once complete. Buffer, parse, emit at the end.
+            buffered = [] if (chat and tools) else None
+
             def emit(text):
+                if buffered is not None:
+                    buffered.append(text)
+                    return
                 choice = ({"index": 0, "delta": {"content": text}, "logprobs": None,
                            "finish_reason": None} if chat else
                           {"index": 0, "text": text, "logprobs": None, "finish_reason": None})
@@ -498,6 +537,20 @@ class APIHandler(BaseHTTPRequestHandler):
             stats = self.server.engine.generate(
                 prompt, maximum, temperature, top_p, emit, cache_slot)
             finish = "length" if stats["length_limited"] else "stop"
+            if buffered is not None:
+                clean, tool_calls = coli_tools.parse_tool_calls("".join(buffered))
+                if tool_calls:
+                    if clean:
+                        event([{"index": 0, "delta": {"content": clean}, "logprobs": None,
+                                "finish_reason": None}])
+                    event([{"index": 0, "delta": {"tool_calls": [
+                        {"index": i, "id": c["id"], "type": "function", "function": c["function"]}
+                        for i, c in enumerate(tool_calls)]},
+                        "logprobs": None, "finish_reason": None}])
+                    finish = "tool_calls"
+                else:
+                    event([{"index": 0, "delta": {"content": "".join(buffered)},
+                            "logprobs": None, "finish_reason": None}])
             final_choice = ({"index": 0, "delta": {}, "logprobs": None, "finish_reason": finish}
                             if chat else {"index": 0, "text": "", "logprobs": None,
                                           "finish_reason": finish})
@@ -538,8 +591,9 @@ class APIHandler(BaseHTTPRequestHandler):
         enable_thinking = body.get("enable_thinking", reasoning_effort not in (None, "none"))
         if not isinstance(enable_thinking, bool):
             raise APIError(400, "`enable_thinking` must be a boolean.", "enable_thinking")
-        prompt = render_chat(body.get("messages"), enable_thinking, reasoning_effort)
-        self.generation(body, prompt, request_id, True)
+        tools = body.get("tools")
+        prompt = render_chat(body.get("messages"), enable_thinking, reasoning_effort, tools)
+        self.generation(body, prompt, request_id, True, tools=tools)
 
     def completion(self, body, request_id):
         prompt = body.get("prompt")
