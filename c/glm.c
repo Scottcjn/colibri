@@ -35,6 +35,7 @@
 #include "tok.h"
 #include "tier.h"
 #include "grammar.h"                              /* metodo F: draft grammaticali (#48) */
+#include "gpu_offload.h"                          /* remote GPU expert tier (CXG1); no-op unless -DCOLI_GPU_OFFLOAD */
 #ifdef COLI_CUDA
 #include <omp.h>
 #include "backend_cuda.h"
@@ -76,6 +77,7 @@ typedef struct {
 /* fmt: 0 F32, 1 INT8, 2 INT4 (2/byte), 3 INT2 (4/byte). q4 ospita sia int4 che int2 packed. */
 typedef struct {
     int fmt; float *qf; int8_t *q8; uint8_t *q4; float *s; int O, I;
+    int gpu_id;   /* remote GPU expert tier: 0=unpinned, else server id+1 (COLI_GPU_OFFLOAD) */
 #ifdef COLI_CUDA
     ColiCudaTensor *cuda;
 #endif
@@ -529,6 +531,16 @@ static void quant_scratch(size_t xn, size_t sn, int8_t **xq, float **sx){
 }
 
 static void matmul_qt(float *y, const float *x, QT *w, int S){
+#ifdef COLI_GPU_OFFLOAD
+    /* Remote GPU expert tier: a hot-store int4 tensor pinned on the GPU server
+     * runs its BATCHED matmuls there (prefill / MTP verify). Single-token decode
+     * (S<min_batch) stays on VSX -- measured: per-call round-trip overhead beats
+     * the GPU there regardless of card. Any error falls through to the CPU path,
+     * so offload never changes the result, only where the multiply runs. */
+    if(gpu_offload_active() && w->gpu_id>0 && w->fmt==2 && S>=g_gpu_min_batch){
+        if(gpu_matmul_id(w->gpu_id-1, x, y, S, w->I, w->O)==0) return;
+    }
+#endif
 #ifdef COLI_CUDA
     /* The CUDA backend owns persistent copies only for model-resident tensors.
      * Streaming expert slots are reused for different IDs and must never enter
@@ -2462,6 +2474,39 @@ static void pin_wire(Model *m){
             "(no compression) in %.0fs\n", wired/1e9, now_s()-t0);
 }
 
+#ifdef COLI_GPU_OFFLOAD
+/* Upload the hottest (hot-store, never-evicted) int4 experts to the GPU server,
+ * up to COLI_GPU_PIN_GB (default 5). Only these have stable memory; streamed
+ * ws[] slabs are reused and must never be pinned. Sets gpu_id on each tensor so
+ * matmul_qt routes its batched calls to the GPU. Best-effort: any failure just
+ * leaves that tensor on the CPU path. */
+static void gpu_pin_hot(Model *m){
+    if(!gpu_offload_active()) return;
+    Cfg *c=&m->c;
+    double budget_gb = getenv("COLI_GPU_PIN_GB")?atof(getenv("COLI_GPU_PIN_GB")):5.0;
+    int64_t budget=(int64_t)(budget_gb*1e9), used=0;
+    int nexp=0, ntensor=0; double t0=now_s();
+    for(int i=0;i<c->n_layers;i++){
+        for(int z=0;z<m->npin[i];z++){
+            ESlot *s=&m->pin[i][z]; QT *qs[3]={&s->g,&s->u,&s->d};
+            int64_t esz=0; int allint4=1;
+            for(int k=0;k<3;k++){ if(qs[k]->fmt!=2){ allint4=0; break; }
+                esz+=(int64_t)qs[k]->O*((qs[k]->I+1)/2)+(int64_t)qs[k]->O*4; }
+            if(!allint4) continue;
+            if(used+esz>budget) goto done;
+            int ok=1;
+            for(int k=0;k<3;k++){ int id=gpu_pin_i4(qs[k]->q4,qs[k]->s,qs[k]->O,qs[k]->I);
+                if(id<0){ ok=0; break; } qs[k]->gpu_id=id+1; ntensor++; }
+            if(!ok) goto done;                       /* server gone: stop pinning */
+            used+=esz; nexp++;
+        }
+    }
+done:
+    fprintf(stderr,"[gpu-offload] pinned %d experts (%d tensors, %.2f GB VRAM) in %.1fs\n",
+        nexp,ntensor,used/1e9,now_s()-t0);
+}
+#endif
+
 static void pin_load(Model *m, const char *statspath, double gb){
     FILE *f=fopen(statspath,"r"); if(!f){ perror(statspath); return; }
     typedef struct { int l,e; uint32_t c; } Rec;
@@ -2784,6 +2829,11 @@ int main(int argc, char **argv){
       /* SEMPRE: senza clamp la LRU cresce fino a cap*76 layer = decine di GB -> OOM-kill.
        * RAM_GB assente o <=0 = budget automatico da MemAvailable. */
       cap_for_ram(&m, ram_env, ebits, est_ctx); }
+#ifdef COLI_GPU_OFFLOAD
+    /* remote GPU expert tier: connect + pin hot experts AFTER pin_load populated
+     * the hot-store. One env var (COLI_GPU_OFFLOAD=host:port) turns it on. */
+    if(gpu_offload_init()) gpu_pin_hot(&m);
+#endif
     const char *stats=getenv("STATS");   /* STATS=<file> -> istogramma uso expert a fine run */
 
     /* modo scoring per benchmark: SCORE=<requests.txt> -> log-likelihood per riga */
